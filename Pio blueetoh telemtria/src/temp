@@ -1,0 +1,41 @@
+Boa, os dois ajustes principais entraram: `ACS_PIN = 32` (ADC válido) e a fórmula agora usa `2.52` / `0.100`, compatível com o sensor de 20A e com o offset que tínhamos visto nos dados. Isso deve ter eliminado o erro grosseiro.
+
+Três pontos que ainda valem ajuste, em ordem de impacto:
+
+**1. Leitura única, sem média — ainda é vulnerável a ruído do BTS7960**
+
+```cpp
+int adc = analogRead(ACS_PIN);
+```
+
+Uma leitura isolada, com o motor comutando PWM em 5kHz na mesma placa, pega o ADC em qualquer fase aleatória do ruído de comutação. Isso é o tipo de coisa que gera os "2A fantasma" voltando de outra forma, intermitente. Faça uma média de algumas dezenas de amostras antes de calcular a corrente:
+
+```cpp
+int lerACS712Media() {
+    const int N = 100;
+    long soma = 0;
+    for (int i = 0; i < N; i++) {
+        soma += analogRead(ACS_PIN);
+        delayMicroseconds(50);
+    }
+    return soma / N;
+}
+```//No telemetry_task, troque `int adc = analogRead(ACS_PIN);` por `int adc = lerACS712Media();`. Como a task já tem 1.5s de período, não tem custo real adicionar isso.
+
+**2. Usar a reta calibrada empiricamente, não a fórmula nominal**
+
+A regressão que fizemos com os dados reais (ida+volta) deu:
+
+$$I = 9{,}84 \cdot V_{sensor} - 24{,}39$$
+
+Isso difere ligeiramente da fórmula nominal `(V - 2.52)/0.100` (que equivale a inclinação 10,0 e intercepto -25,2). A diferença é pequena, mas a reta empírica já absorve qualquer erro real do seu divisor físico, tolerância do chip e não-linearidade — ela é estritamente mais precisa porque foi medida no seu circuito real, não no datasheet. Troque:
+
+```cpp
+float corrente = 9.84 * tensao_real_sensor - 24.39;
+```
+
+**3. Confirme o "zero" real, não só o extrapolado**
+
+O `2.52` (ou o intercepto -24.39) veio de pontos medidos entre 20% e 100% de potência — ninguém mediu o motor genuinamente parado, sem corrente nenhuma, nessa leva de dados. A reta foi extrapolada para baixo. Antes de fechar isso como definitivo, faça uma leitura com o motor 100% desligado (sem PWM, sem enable) e confira se a corrente reportada bate com 0 ± alguma tolerância pequena. Se não bater, o ajuste fino fica em torno do intercepto, não da inclinação.
+
+Faz esse teste de zero-real e me manda o valor que aparece — com isso a calibração fecha.
