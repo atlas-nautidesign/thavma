@@ -73,7 +73,7 @@ void telemetry_task(void *pvParameters);
 void motor_dc_ramp_task(void *pvParameters);
 void rpm_calc_task(void *pvParameters);
 void motor_passo_as5600_task(void *pvParameters);
-
+int lerACS712Media();
 int lerPosicaoAS5600_Raw();
 float lerAnguloAS5600_Graus();
 void IRAM_ATTR contador();
@@ -281,10 +281,10 @@ void telemetry_task(void *pvParameters) {
 
     while (1) {
         // 1. Leitura de Corrente (ACS712)
-        int adc = analogRead(ACS_PIN);
+        int adc = lerACS712Media();
         float tensao_pino = adc * (3.3 / 4095.0);
         float tensao_real_sensor = tensao_pino * FATOR_DIVISOR; 
-        float corrente = (tensao_real_sensor - 2.52) / 0.100;
+        float corrente = 9.84 * tensao_real_sensor - 24.39;
 
         // 2. Leitura de Temperatura (DS18B20)
         byte data[2];
@@ -353,4 +353,15 @@ void rpm_calc_task(void *pvParameters) {
 
         rpm = (copiaPulsos / 4.0) * 60.0; // Cálculo baseado em 4 furos
     }
+}
+
+int lerACS712Media() {
+    const int N = 100;
+    long soma = 0;
+    for (int i = 0; i < N; i++) {
+        soma += analogRead(ACS_PIN);
+        delayMicroseconds(50);
+    }
+    soma= soma / N;
+    return soma;
 }
