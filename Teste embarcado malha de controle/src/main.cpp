@@ -223,12 +223,12 @@ struct Supervisor
 //======================================================================
 // Pinos Uart 2 Fly to ground
 #define RX_PIN 16 
-#define TX_PIN 17 
+#define TX_PIN 25      
 HardwareSerial RadioUART(2);
 bfs::SbusRx sbus_rx(&RadioUART, RX_PIN, TX_PIN, true);
 //incialização do objeto sbus_rx Radio com os pinos RX e TX do ESP32 e inversão de sinal habilitada
 
-#define TX_TELEMETRY 25   // ou qualquer GPIO livre
+#define TX_TELEMETRY 17   // ou qualquer GPIO livre
 HardwareSerial TelemetryUART(1);
 
 
@@ -351,221 +351,85 @@ void sendTelemetry();
 
 void IRAM_ATTR rpmInterrupt();
 
+#include <Arduino.h>
+
 void setup()
 {
-    // =========================================================
-    // SERIAL DEBUG
-    // =========================================================
-    
-    delay(200);
+    Serial.begin(115200);
+    delay(3000);
 
-    // =========================================================
-    // BOOT TIME SYSTEM
-    // =========================================================
-    status.bootTime = millis();
-    status.state = INIT;
-
-    // =========================================================
-    // GPIO MOTOR DC (BTS7960)
-    // =========================================================
-    pinMode(REN_PIN, OUTPUT);
-    pinMode(LEN_PIN, OUTPUT);
-
-    digitalWrite(REN_PIN, LOW);
-    digitalWrite(LEN_PIN, LOW);
-
-    ledcSetup(0, motor.baseFreq, motor.resolutionPWM);   // RPWM
-    ledcSetup(1, motor.baseFreq, motor.resolutionPWM);   // LPWM
-
-    ledcAttachPin(RPWM_PIN, 0);
-    ledcAttachPin(LPWM_PIN, 1);
-
-    
-
-
-    // =========================================================
-    // MOTOR DE PASSO
-    // =========================================================
-    pinMode(STEP_PIN, OUTPUT);
-    pinMode(DIR_PIN, OUTPUT);
-    pinMode(EN_PIN, OUTPUT);
-
-    digitalWrite(EN_PIN, LOW); // habilitado por padrão
-
-
-    // =========================================================
-    // SENSOR DE CORRENTE / ANALÓGICO
-    // =========================================================
-    pinMode(ACS_PIN, INPUT);
-
-
-    // =========================================================
-    // RPM INTERRUPT
-    // =========================================================
-    pinMode(RPM_PIN, INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(RPM_PIN), rpmInterrupt, FALLING);
-
-
-    // =========================================================
-    // I2C - AS5600
-    // =========================================================
-    Wire.begin(I2C_SDA, I2C_SCL);
-
-
-    // =========================================================
-    // RADIO (SBUS)
-    // =========================================================
-    initRadio();
-
-
-    // =========================================================
-    // PID / CONTROLE
-    // =========================================================
-    initPID();
-    initSoftStart();
-
-
-    // =========================================================
-    // ESTADO INICIAL DO SISTEMA
-    // =========================================================
-    status.state = WAIT_RADIO;
-
-
-    // =========================================================
-    // TASKS FREERTOS
-    // =========================================================
-
-    xTaskCreatePinnedToCore(
-        supervisorTask,
-        "supervisorTask",
-        4096,
-        NULL,
-        3,
-        NULL,
-        1
-    );
-
-    xTaskCreatePinnedToCore(
-        motorTask,
-        "motorTask",
-        4096,
-        NULL,
-        3,
-        NULL,
-        1
-    );
-
-    xTaskCreatePinnedToCore(
-        stepperTask,
-        "stepperTask",
-        4096,
-        NULL,
-        2,
-        NULL,
-        1
-    );
-
-    xTaskCreatePinnedToCore(
-        sensorTask,
-        "sensorTask",
-        4096,
-        NULL,
-        2,
-        NULL,
-        0
-    );
-
-    xTaskCreatePinnedToCore(
-        telemetryTask,
-        "telemetryTask",
-        4096,
-        NULL,
-        1,
-        NULL,
-        0
-    );
-
-      // no setup
-      xTaskCreatePinnedToCore(
-      currentSensorTask,
-      "currentSensorTask",
-      2048,
-      NULL,
-      2,
-      NULL,
-      0
-);
-
-
-    // =========================================================
-    // FINALIZAÇÃO SEGURA
-    // =========================================================
-    emergencyStop(); // garante tudo desligado no boot
-
-    TelemetryUART.println("[SYSTEM] INIT COMPLETE -> WAIT_RADIO");
+    Serial.println("ESP32 OK");
 }
 
-void loop() {
-    // 1. Lê os pacotes crus do rádio
-    updateRadio();
-
-    // 2. Transforma em valores de -1.0 a +1.0 (Resolvemos o bug fantasma!)
-    processRadioCommands();
-
-    // 3. Pensa no que fazer (Máquina de Estados)
-    updateStateMachine();
-
-    // 4. Respira para não travar o microcontrolador (Roda a 100Hz)
-    vTaskDelay(pdMS_TO_TICKS(10)); 
+void loop()
+{
+    Serial.println("LOOP");
+    delay(1000);
 }
+
+
 
 // ---------------------
 // Inicio funções de radio
 // ---------------------
 void initRadio()
 {
-    // SBUS já configurado pelo hardware serial externo (Serial2)
-    RadioUART.begin(115200, SERIAL_8N1, RX_PIN, TX_PIN);
+    // Inicializa a UART física
+    RadioUART.begin(115200, SERIAL_8E2, RX_PIN, TX_PIN);
+
+    // Inicializa o driver SBUS
+    sbus_rx.Begin();
+
+    // Telemetria
     TelemetryUART.begin(115200, SERIAL_8N1, -1, TX_TELEMETRY);
+
     radio.connected = false;
     radio.failsafe = true;
     radio.lastPacket = millis();
-    TelemetryUART.println("Telemetria INIT OK");
+
+    TelemetryUART.println("SBUS INIT OK");
 }
 
 void updateRadio()
 {
-    // =====================================================
-    // LEITURA (SBUS já vem pronto na lib)
-    // =====================================================
+    // Tenta ler um frame SBUS
     if (sbus_rx.Read())
     {
         bfs::SbusData data = sbus_rx.data();
 
-        radio.steeringRaw = data.ch[0]; //Analogico do controle horizontal
-        radio.throttleRaw = data.ch[2]; //Analogico do controle vertical
+        // Atualiza canais
+        radio.steeringRaw = data.ch[0];
+        radio.throttleRaw = data.ch[2];
 
+        // Estado do receptor
         radio.failsafe = data.failsafe;
 
+        // Alguns receptores continuam transmitindo frames mesmo em failsafe
+        radio.connected = !data.failsafe;
+
+        // Marca o instante do último pacote válido
         radio.lastPacket = millis();
 
-        // rádio vivo
-        radio.connected = true;
+        /*
+        // DEBUG (descomente apenas para teste)
+
+        TelemetryUART.print("CH0=");
+        TelemetryUART.print(radio.steeringRaw);
+
+        TelemetryUART.print(" CH2=");
+        TelemetryUART.print(radio.throttleRaw);
+
+        TelemetryUART.print(" FS=");
+        TelemetryUART.println(radio.failsafe);
+        */
     }
 
-    // =====================================================
-    // TIMEOUT (perda de sinal real)
-    // =====================================================
+    // Timeout de comunicação
     if (millis() - radio.lastPacket > 100)
     {
         radio.connected = false;
         radio.failsafe = true;
     }
-
-    // =====================================================
-    // TELEMETRIA INTERNA
-    // =====================================================
-    // nada de decisão aqui, só estado bruto
 }
 
 void processRadioCommands()
