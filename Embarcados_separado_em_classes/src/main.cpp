@@ -12,8 +12,8 @@
 // ======================================================================
 // CONFIGURAÇÕES GLOBAIS E PINOS
 // ======================================================================
-#define RX_PIN 16 
-#define TX_PIN 17 
+#define RX_PIN 16 //controle
+#define TX_PIN 5 //telemetria
 #define RPWM_PIN 26
 #define LPWM_PIN 27
 #define REN_PIN 14
@@ -30,7 +30,9 @@
 
 SemaphoreHandle_t i2cMutex; // falg semaforo evitar conflito i2c
 HardwareSerial RadioUART(2);
-bfs::SbusRx sbus_rx(&RadioUART, RX_PIN, TX_PIN, true);
+bfs::SbusRx sbus_rx(&RadioUART, RX_PIN, TX_PIN, true); 
+
+HardwareSerial Telemetria(1); //define o pino da telemetria pra UART1
 
 volatile unsigned long rpmPulses = 0;
 volatile unsigned long lastPulseTime = 0;
@@ -688,6 +690,8 @@ void telemetryTask(void *pvParameters) {
 void setup() {
     Serial.begin(115200);
     Serial.println("Inicializando Sistema Embarcado...");
+
+    Telemetria.begin(57600, SERIAL_8N1, -1, TX_PIN); //inicializa fisicamente o pino na UART
 
     i2cMutex = xSemaphoreCreateMutex();
     radio.begin();
