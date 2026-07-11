@@ -90,7 +90,7 @@ public:
         }
 
         // Timeout de 100ms - Resposta rápida de segurança
-        if (millis() - lastPacket > 100) {
+        if (millis() - lastPacket > 30 ) {
             connected = false;
             failsafe = true;
             throttle = 0.0f;  // Por segurança, zera fisicamente a variável
@@ -143,7 +143,7 @@ public:
             sumVoltage += analogRead(pin) * (3.3f / 4095.0f);
         }
         // Ajuste a fórmula conforme o modelo do seu ACS (0.68f ou outro fator)
-        float instantCurrent = ((sumVoltage / 10.0f) - 1.75f) / 0.68f; 
+        float instantCurrent = ((sumVoltage / 10.0f) - 1.66666f) / 0.68f; 
         currentFiltered = (0.1f * instantCurrent) + (0.9f * currentFiltered); // Filtro passa-baixa
     }
 
@@ -711,7 +711,7 @@ void telemetryTask(void *pvParameters) {
             sensors.getAngle(), 
             (int)supervisor.getState(), 
             radio.getThrottle(),
-            radio.getSteering(),   // <-- Adicionado para bater com a classe
+            radio.getSteering(), 
             sensors.getAccelX(),
             sensors.getVelKmh()
         );
@@ -721,7 +721,7 @@ void telemetryTask(void *pvParameters) {
 
 void setup() {
     Serial.begin(115200);
-    TelemUART.begin(115200, SERIAL_8N1, -1, TELEM_TX_PIN);
+    TelemUART.begin(57600, SERIAL_8N1, -1, TELEM_TX_PIN);
     
     i2cMutex = xSemaphoreCreateMutex();
     
