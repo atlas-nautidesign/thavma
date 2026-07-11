@@ -6,6 +6,9 @@
 #include "freertos/task.h"
 #include "BluetoothSerial.h"
 
+// para adicionar gpu6050 i2c //velocidade escalar e  vibração
+// adicionar sensor de tensao //carregmento bateria
+
 // =========================================================================
 // 1. CONFIGURAÇÕES DE COMUNICAÇÃO E PINOS
 // =========================================================================
