@@ -1,23 +1,21 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <AS5600.h>
+#include <I2Cdev.h>   // Corrigido para < > para o PlatformIO não se perder
+#include <MPU6050.h>
 #include <sbus.h>
-#include <PS4Controller.h>
-#include <WiFi.h>
-#include <AsyncTCP.h>
-#include <ESPAsyncWebServer.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 // ======================================================================
-// CONFIGURAÇÕES GLOBAIS E PINOS
+// PINOS CONFIGURADOS
 // ======================================================================
-#define RX_PIN 16 
-#define TX_PIN 17 
+#define SBUS_RX_PIN 16
+#define TELEM_TX_PIN 4  // Serial1 TX enviando os dados do gráfico
 #define RPWM_PIN 26
 #define LPWM_PIN 27
-#define REN_PIN 14
-#define LEN_PIN 12
+#define REN_PIN 17      // Habilita BTS7960 (Direita)
+#define LEN_PIN 5       // Habilita BTS7960 (Esquerda)
 #define ACS_PIN 32
 #define RPM_PIN 13
 #define I2C_SDA 22
@@ -26,24 +24,29 @@
 #define DIR_PIN 19 
 #define EN_PIN 21
 #define ENCODER_HOLES 28.0f
-#define MAX_MOTOR_RPM 3000.0f // Ajuste para a velocidade máxima real do motor
+#define MAX_MOTOR_RPM 2900.0f
 
-SemaphoreHandle_t i2cMutex; // falg semaforo evitar conflito i2c
-HardwareSerial RadioUART(2);
-bfs::SbusRx sbus_rx(&RadioUART, RX_PIN, TX_PIN, true);
-
+// Mutex e variável unificada para o leitor de RPM
 volatile unsigned long rpmPulses = 0;
 volatile unsigned long lastPulseTime = 0;
+portMUX_TYPE mutexRPM = portMUX_INITIALIZER_UNLOCKED;
+
+SemaphoreHandle_t i2cMutex;
+HardwareSerial SbusUART(2);
+HardwareSerial TelemUART(1); 
+bfs::SbusRx sbus_rx(&SbusUART, SBUS_RX_PIN, -1, true);
+
+// Interrupção limpa e segura para o ESP32
 void IRAM_ATTR rpmInterrupt() {
     unsigned long now = micros();
-    if (now - lastPulseTime > 1000) { // Ignora pulsos com menos de 1ms de diferença (limita a 60.000 RPM max)
+    if (now - lastPulseTime > 500) { // Ignora pulsos com menos de 1ms de diferença (limita a 60.000 RPM max)
         rpmPulses++;
         lastPulseTime = now;
     }
 }
 
 // ======================================================================
-// 1. CLASSES DE CONTROLE (SBUS e PS4)
+// 1. RÁDIO
 // ======================================================================
 class RadioControl {
 private:
@@ -68,17 +71,26 @@ public:
     }
 
     void update() {
-        if (sbus_rx.Read()) {
+        // CORREÇÃO AQUI: 'while' esvazia o buffer e garante latência zero
+        while (sbus_rx.Read()) {
             bfs::SbusData data = sbus_rx.data();
             failsafe = data.failsafe;
-            connected = true;
-            lastPacket = millis();
-            steering = normalize(data.ch[0], 550, 1220, 1925, 40);
-            throttle = normalize(data.ch[2], 320, 960, 1745, 120);
+            
+            // Só atualizamos os controles se o receptor não reportar falha de link
+            if (!failsafe) {
+                connected = true;
+                lastPacket = millis();
+                steering = normalize(data.ch[0], 550, 1220, 1925, 40);
+                throttle = normalize(data.ch[2], 320, 960, 1745, 120);
+            }
         }
+
+        // Timeout de 100ms - Resposta rápida de segurança
         if (millis() - lastPacket > 100) {
             connected = false;
             failsafe = true;
+            throttle = 0.0f;  // Por segurança, zera fisicamente a variável
+            steering = 0.0f;  // Zera a direção também para não travar virado
         }
     }
 
@@ -87,208 +99,19 @@ public:
     bool isConnected() const { return connected && !failsafe; }
 };
 
-class PS4DebugControl {
-private:
-    float throttle = 0.0f;
-    float steering = 0.0f;
-
-public:
-    void begin(const char* macAddress) {
-        PS4.begin(macAddress);
-        Serial.println("[PS4] Aguardando conexão Bluetooth...");
-    }
-
-    void update() {
-        if (PS4.isConnected()) {
-            throttle = constrain(PS4.RStickY() / 127.0f, -1.0f, 1.0f);
-            steering = constrain(PS4.LStickX() / 127.0f, -1.0f, 1.0f);
-        }
-    }
-
-    float getThrottle() const { return throttle; }
-    float getSteering() const { return steering; }
-    bool isConnected() const { return PS4.isConnected(); }
-};
-
 // ======================================================================
-// 2. CLASSE DASHBOARD WEB COM GRÁFICOS E JOYSTICK
+// 2. TELEMETRIA VIA SERIAL1 (GRAFICOS)
 // ======================================================================
-class WebDashboard {
-private:
-    AsyncWebServer server;
-    AsyncEventSource events;
-
-    const char* htmlPage = R"rawliteral(
-    <!DOCTYPE HTML><html>
-    <head>
-      <title>Telemetria - Casco 1m</title>
-      <meta name="viewport" content="width=device-width, initial-scale=1">
-      <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-      <style>
-        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #121212; color: #e0e0e0; margin: 0; padding: 15px; }
-        h2 { color: #00ffcc; text-align: center; margin-bottom: 5px; }
-        .status-box { text-align: center; padding: 10px; background: #222; border-radius: 6px; font-weight: bold; font-size: 1.2em; margin-bottom: 15px; border: 1px solid #444; }
-        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 20px; }
-        .card { background-color: #1e1e1e; padding: 15px; border-radius: 8px; border-left: 4px solid #00ffcc; text-align: center; }
-        .val { font-size: 1.6em; font-weight: bold; color: #fff; display: block; margin-top: 5px; }
-        .dashboard-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 15px; }
-        .panel { background-color: #1e1e1e; padding: 15px; border-radius: 8px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; }
-        canvas { max-width: 100%; }
-        #joyCanvas { background: #111; border: 2px solid #333; border-radius: 50%; box-shadow: inset 0 0 10px #000; }
-      </style>
-    </head>
-    <body>
-      <h2>Painel de Engenharia - Propulsão & Telemetria</h2>
-      <div id="sys-state" class="status-box" style="color: #ffaa00;">Estado: Conectando...</div>
-      
-      <div class="grid">
-        <div class="card">Corrente <span id="current" class="val">0.0 A</span></div>
-        <div class="card">Motor RPM <span id="rpm" class="val">0 RPM</span></div>
-        <div class="card"> Ângulo Leme <span id="angle" class="val">0.0 &deg;</span></div>
-      </div>
-
-      <div class="dashboard-grid">
-        <div class="panel">
-          <h3 style="color: #00ffcc; margin-top:0;">Posição do Controle (Manche)</h3>
-          <canvas id="joyCanvas" width="200" height="200"></canvas>
-          <div style="margin-top: 10px; font-size: 0.9em; color: #aaa;">
-            X (Leme): <span id="valX">0.00</span> | Y (Acelerador): <span id="valY">0.00</span>
-          </div>
-        </div>
-
-        <div class="panel">
-          <h3 style="color: #00ffcc; margin-top:0;">Motor: RPM & Corrente</h3>
-          <canvas id="motorChart"></canvas>
-        </div>
-
-        <div class="panel">
-          <h3 style="color: #00ffcc; margin-top:0;">Atuação do Leme (&deg;)</h3>
-          <canvas id="rudderChart"></canvas>
-        </div>
-      </div>
-
-      <script>
-        // Lógica do Canvas do Joystick
-        const jCanvas = document.getElementById("joyCanvas");
-        const jCtx = jCanvas.getContext("2d");
-        function drawJoystick(x, y) {
-          jCtx.clearRect(0, 0, 200, 200);
-          // Linhas de Crosshair
-          jCtx.strokeStyle = "#333"; jCtx.lineWidth = 1;
-          jCtx.beginPath(); jCtx.moveTo(100, 0); jCtx.lineTo(100, 200); jCtx.moveTo(0, 100); jCtx.lineTo(200, 100); jCtx.stroke();
-          // Círculo de limites
-          jCtx.strokeStyle = "#444"; jCtx.beginPath(); jCtx.arc(100, 100, 80, 0, 2*Math.PI); jCtx.stroke();
-          // Posição calculada
-          let posX = 100 + (x * 80);
-          let posY = 100 - (y * 80); // Y invertido para tela
-          // Ponto do Joystick
-          jCtx.fillStyle = "#00ffcc"; jCtx.beginPath(); jCtx.arc(posX, posY, 10, 0, 2*Math.PI); jCtx.fill();
-          jCtx.strokeStyle = "#fff"; jCtx.lineWidth = 2; jCtx.stroke();
-        }
-        drawJoystick(0, 0);
-
-        // Configuração dos Gráficos Chart.js
-        const maxPoints = 30;
-        const labels = Array(maxPoints).fill("");
-
-        const motorChart = new Chart(document.getElementById('motorChart'), {
-          type: 'line',
-          data: {
-            labels: labels,
-            datasets: [
-              { label: 'RPM', data: Array(maxPoints).fill(0), borderColor: '#00ffcc', yAxisID: 'yRPM', tension: 0.3, pointRadius: 0 },
-              { label: 'Corrente (A)', data: Array(maxPoints).fill(0), borderColor: '#ff4444', yAxisID: 'yCurr', tension: 0.3, pointRadius: 0 }
-            ]
-          },
-          options: {
-            responsive: true, animation: false,
-            scales: {
-              yRPM: { type: 'linear', position: 'left', min: 0, max: 3200, grid: { color: '#333' } },
-              yCurr: { type: 'linear', position: 'right', min: 0, max: 30, grid: { drawOnChartArea: false } }
-            }
-          }
-        });
-
-        const rudderChart = new Chart(document.getElementById('rudderChart'), {
-          type: 'line',
-          data: {
-            labels: labels,
-            datasets: [{ label: 'Ângulo (&deg;)', data: Array(maxPoints).fill(0), borderColor: '#ffbb00', tension: 0.2, pointRadius: 0, fill: true, backgroundColor: 'rgba(255, 187, 0, 0.1)' }]
-          },
-          options: {
-            responsive: true, animation: false,
-            scales: { y: { min: -45, max: 45, grid: { color: '#333' } } }
-          }
-        });
-
-        // Eventos via Server-Sent Events (SSE)
-        if (!!window.EventSource) {
-          var source = new EventSource('/events');
-          source.addEventListener('telemetry', function(e) {
-            var d = JSON.parse(e.data);
-            
-            // Atualiza numéricos
-            document.getElementById("current").innerHTML = d.current.toFixed(2) + " A";
-            document.getElementById("rpm").innerHTML = d.rpm.toFixed(0) + " RPM";
-            document.getElementById("angle").innerHTML = d.angle.toFixed(1) + " &deg;";
-            
-            // Atualiza Estado e Cor
-            const stateEl = document.getElementById("sys-state");
-            stateEl.innerHTML = "Estado: " + d.state;
-            if(d.state.includes("Operando")) stateEl.style.color = "#00ffcc";
-            else if(d.state.includes("FALHA")) stateEl.style.color = "#ff4444";
-            else stateEl.style.color = "#ffaa00";
-
-            // Atualiza Joystick
-            document.getElementById("valX").innerHTML = d.joyX.toFixed(2);
-            document.getElementById("valY").innerHTML = d.joyY.toFixed(2);
-            drawJoystick(d.joyX, d.joyY);
-
-            // Atualiza Gráficos
-            motorChart.data.datasets[0].data.shift(); motorChart.data.datasets[0].data.push(d.rpm);
-            motorChart.data.datasets[1].data.shift(); motorChart.data.datasets[1].data.push(d.current);
-            motorChart.update();
-
-            rudderChart.data.datasets[0].data.shift(); rudderChart.data.datasets[0].data.push(d.angle);
-            rudderChart.update();
-          }, false);
-        }
-      </script>
-    </body>
-    </html>
-    )rawliteral";
-
+class SerialTelemetry {
 public:
-    WebDashboard() : server(80), events("/events") {}
-
-    void begin() {
-        WiFi.softAP("Barco_Debug", "12345678");
-        Serial.print("[WIFI] AP Iniciado. IP: ");
-        Serial.println(WiFi.softAPIP());
-
-        server.on("/", HTTP_GET, [this](AsyncWebServerRequest *request){
-            request->send(200, "text/html", htmlPage);
-        });
-
-        server.addHandler(&events);
-        server.begin();
-        Serial.println("[WEB] Servidor HTTP Online");
-    }
-
-    void sendData(float current, float rpm, float angle, const String& stateStr, float joyX, float joyY) {
-        String json = "{\"current\":"; json += String(current, 2);
-        json += ",\"rpm\":"; json += String(rpm, 0);
-        json += ",\"angle\":"; json += String(angle, 1);
-        json += ",\"state\":\""; json += stateStr;
-        json += "\",\"joyX\":"; json += String(joyX, 2);
-        json += ",\"joyY\":"; json += String(joyY, 2);
-        json += "}";
-        events.send(json.c_str(), "telemetry", millis());
+    void sendData(float current, float rpm, float angle, int state, float getThrottle(),float getSteering(), float accelX, float velKmh) {
+        TelemUART.printf("Corrente_A:%.2f,RPM:%.0f,Angulo_Graus:%.1f,Estado_Erro:%d,Acelerador_Pct:%.0f,Direção_Pct:%.0f,Accelação_ms2:%.2f,Vel_Kmh:%.2f\n", 
+                         current, rpm, angle, state, getThrottle() * 100.0f, accelX, velKmh);
     }
 };
 
 // ======================================================================
-// 3. ATUADORES E SENSORES
+// 3. SENSORES E ATUADORES
 // ======================================================================
 class SensorSuite {
 private:
@@ -296,158 +119,176 @@ private:
     float currentRPM = 0.0f;
     unsigned long lastRpmTime = 0;
     AS5600 as5600;
+    MPU6050 mpu;
+
+    float accelX = 0.0f;
+    float velocidadeX = 0.0f;
+    int64_t lastNavTimeMicros = 0;
+    static constexpr float ALFA_DRIFT = 0.98f;
+    
+    // NOVA VARIÁVEL: Guarda o ângulo para leitura rápida sem travar o barramento I2C
+    float lemeAngle = 0.0f; 
 
 public:
     void begin() {
         pinMode(ACS_PIN, INPUT);
         pinMode(RPM_PIN, INPUT_PULLUP);
         attachInterrupt(digitalPinToInterrupt(RPM_PIN), rpmInterrupt, FALLING);
-        Wire.begin(I2C_SDA, I2C_SCL);
+        
+        Wire.begin(I2C_SDA, I2C_SCL, 400000); 
+        as5600.begin(); 
+        
+        Serial.println("Inicializando MPU6050...");
+        mpu.initialize();
+        if (!mpu.testConnection()) {
+            Serial.println("Falha na conexao com o MPU6050!");
+        } else {
+            mpu.setFullScaleAccelRange(MPU6050_ACCEL_FS_2);
+        }
+
         lastRpmTime = millis();
+        lastNavTimeMicros = esp_timer_get_time();
     }
 
     void update() {
-        // Corrente
-        int adc = analogRead(ACS_PIN);
+        // --- 1. LEITURA DE CORRENTE ---
         float sumVoltage = 0.0f;
-        for(int i = 0; i < 16; i++) {
-            sumVoltage += analogRead(ACS_PIN) * (3.3f / 4095.0f);
-        }
-        float avgVoltage = sumVoltage / 16.0f;
-        float instantCurrent = (avgVoltage - 1.75f) / 0.68f; // Ajuste o 1.75 (offset zero) na prática!
-
-        // Aplica o filtro exponencial suave (Alpha 0.1)
+        for(int i = 0; i < 10; i++) sumVoltage += analogRead(ACS_PIN) * (3.3f / 4095.0f);
+        float instantCurrent = ((sumVoltage / 10.0f) - 1.75f) / 0.68f; 
         currentFiltered = (0.1f * instantCurrent) + (0.9f * currentFiltered);
         
-        // RPM (100ms amostragem)
+        // --- 2. LEITURA DO AS5600 (Leme) ---
+        // Feito aqui, com tempo controlado, para não entupir o barramento I2C
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            lemeAngle = as5600.readAngle() * 0.087890625f;
+            xSemaphoreGive(i2cMutex);
+        }
+
+        // --- 3. LEITURA DE RPM ---
         unsigned long now = millis();
-        unsigned long dt = now - lastRpmTime;
-        if (dt >= 20) {
-            noInterrupts();
-            unsigned long pulses = rpmPulses;
+        unsigned long dt = now - lastRpmTime; 
+        if (dt > 0) { // O delay de 20ms da Task já garante o tempo. Não usar '>= 50' aqui!
+            unsigned long pulses;
+            
+            portENTER_CRITICAL(&mutexRPM);
+            pulses = rpmPulses;
             rpmPulses = 0;
-            interrupts();
+            portEXIT_CRITICAL(&mutexRPM);
 
             currentRPM = (pulses * 60000.0f) / (ENCODER_HOLES * dt);
             lastRpmTime = now;
         }
+
+        // --- 4. LEITURA DO MPU6050 E INTEGRAÇÃO ---
+        int16_t rawAx, rawAy, rawAz, rawGx, rawGy, rawGz;
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            mpu.getMotion6(&rawAx, &rawAy, &rawAz, &rawGx, &rawGy, &rawGz);
+            xSemaphoreGive(i2cMutex);
+            
+            int64_t nowMicros = esp_timer_get_time();
+            float dtNav = (nowMicros - lastNavTimeMicros) / 1000000.0f;
+            lastNavTimeMicros = nowMicros;
+
+            if (dtNav > 0.1f) dtNav = 0.02f; 
+
+            accelX = (rawAx / 16384.0f) * 9.81f;
+            if (fabs(accelX) < 0.18f) accelX = 0.0f;
+
+            velocidadeX += accelX * dtNav;
+            velocidadeX *= ALFA_DRIFT;
+
+            if (currentRPM < 50.0f && fabs(velocidadeX) < 0.5f) {
+                velocidadeX = 0.0f;
+            }
+        }
     }
-    float getAngle() {
-    float angle = 0.0f;
-    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-        angle = as5600.readAngle() * 0.087890625f;
-        xSemaphoreGive(i2cMutex);
-    }
-    return angle; // 
-}
+
+    // Agora este método é apenas uma leitura instantânea de RAM. Perfeito e Seguro.
+    float getAngle() const { return lemeAngle; } 
+    
     float getCurrent() const { return currentFiltered; }
     float getRPM() const { return currentRPM; }
-    
+    float getAccelX() const { return accelX; }
+    float getVelKmh() const { return velocidadeX * 3.6f; }
 };
 
-// Classe básica de controle de Leme adicionada para compilar sem erros
 class SteeringSystem {
 private:
-    static constexpr float STEPS_PER_REV = 200.0f;
-    static constexpr float MICROSTEPS = 4.0f; // Sugestão: reduza para 4x para ter mais velocidade e torque no passo!
-    static constexpr float GEAR_RATIO = 1.0f; // Ajuste se usar correia/engrenagem
-    static constexpr float STEPS_PER_DEGREE = (STEPS_PER_REV * MICROSTEPS * GEAR_RATIO) / 360.0f;
-    static constexpr float MAX_STEP_SPEED = 3000.0f;
-    static constexpr float MIN_STEP_SPEED = 100.0f;
-    static constexpr float STEERING_DEADZONE = 0.05f;
-
     int stepPin, dirPin, enPin;
-    volatile float steeringRef = 0.0f;
     unsigned long lastStepMicros = 0;
+    float currentSpeed = 200.0f;
 
-    float currentRawAngle = 0.0f;
-    float targetAngle = 0.0f;
-    bool isMoving = false;
+    // --- VARIÁVEIS DE POSIÇÃO ---
+    long currentPositionSteps = 0;
+    
+    // CONFIGURAÇÕES DO MOTOR DE PASSO (Ajuste conforme seu hardware)
+    const long STEPS_PER_REV = 3200; // Ex: NEMA 17 com 1/16 microstepping
+    const float MAX_STEERING_ANGLE = 45.0f; // Quantos graus a roda vira no máximo para cada lado
+
+    // Função auxiliar: O módulo (%) do C++ falha com números negativos. 
+    // Essa função garante que o motor entenda o círculo de 360 graus perfeitamente.
+    long mathMod(long a, long b) {
+        return (a % b + b) % b;
+    }
 
 public:
-    SteeringSystem(int step, int dir, int en) : stepPin(step), dirPin(dir), enPin(en) {}
-
+    SteeringSystem(int step, int dir, int en) {
+    stepPin = step;
+    dirPin = dir;
+    enPin = en;
+}
+    
     void begin() {
-        pinMode(stepPin, OUTPUT);
-        pinMode(dirPin, OUTPUT);
+        pinMode(stepPin, OUTPUT); 
+        pinMode(dirPin, OUTPUT); 
         pinMode(enPin, OUTPUT);
-        digitalWrite(enPin, LOW); // Ativa o driver (trava o eixo)
-        digitalWrite(stepPin, LOW);
+        digitalWrite(enPin, LOW); 
         lastStepMicros = micros();
     }
 
-    void calibrateCenter(float currentRawAngleDeg) {
-        currentRawAngle = currentRawAngleDeg;
-        targetAngle = currentRawAngleDeg; // Define o alvo inicial como a posição atual para não dar coice ao ligar
-    }
+    void stepUpdate(float steeringInput, float currentAngle) {
+        // 1. Converter o input do rádio (-1.0 a 1.0) para graus alvo (-45 a +45, por exemplo)
+        float targetAngle = steeringInput * MAX_STEERING_ANGLE;
+        
+        // 2. CONVERTER OS ÂNGULOS PARA PASSOS
+        // Transforma a leitura real do sensor na posição atual
+        long currentPositionSteps = (currentAngle / 360.0f) * STEPS_PER_REV;
+        long targetPositionSteps = (targetAngle / 360.0f) * STEPS_PER_REV;
 
-    void setTarget(float steeringInput) {
-        steeringRef = constrain(steeringInput, -1.0f, 1.0f);
-    }
+        // 3. Achar o erro REAL (A diferença entre onde o sensor diz que estou e o alvo)
+        long error = targetPositionSteps - currentPositionSteps;
+        
+        // 4. A MÁGICA DO CAMINHO MAIS CURTO (350 + 10 = 0)
+        long halfRev = STEPS_PER_REV / 2;
+        error = mathMod(error + halfRev, STEPS_PER_REV) - halfRev;
 
-    // Atualiza apenas a leitura bruta atual (0 a 360 graus) vinda do AS5600
-    void updateAngleFromEncoder(float rawAngleDeg) {
-        currentRawAngle = rawAngleDeg;
-    }
-
-    void stepUpdate() {
-        float input = steeringRef;
-
-        // --- MODO 1: PILOTO ESTÁ MEXENDO NO MANCHE (Giro livre de 360°) ---
-        if (fabs(input) >= STEERING_DEADZONE) {
-            isMoving = true;
-            digitalWrite(dirPin, (input > 0) ? HIGH : LOW);
-
-            // Velocidade de giro proporcional a força no manche
-            float speed = MIN_STEP_SPEED + fabs(input) * (MAX_STEP_SPEED - MIN_STEP_SPEED);
-            unsigned long interval = (unsigned long)(1000000.0f / speed);
-
-            unsigned long now = micros();
-            if (now - lastStepMicros >= interval) {
-                digitalWrite(stepPin, HIGH);
-                delayMicroseconds(3);
-                digitalWrite(stepPin, LOW);
-                lastStepMicros = now;
-            }
-            // Enquanto gira no manche, atualizamos continuamente o alvo com a posição real
-            targetAngle = currentRawAngle; 
-            return;
+        // 5. BANDA MORTA COM TOLERÂNCIA (CRÍTICO PARA SENSORES REAIS)
+        // Defina uma tolerância de passos (ex: 2 a 5) para absorver o ruído do sensor
+        long toleranceSteps = 2; 
+        if (abs(error) <= toleranceSteps) {
+            currentSpeed = 200.0f; // Reseta a memória de inércia da velocidade
+            return; 
         }
 
-        // --- MODO 2: SOLTOU O MANCHE (Trava na posição onde parou usando o AS5600) ---
-        if (isMoving) {
-            // No momento exato que soltou o manche, fixa o alvo no ângulo atual do AS5600
-            targetAngle = currentRawAngle;
-            isMoving = false;
-        }
+        // 6. Define a direção com base no sinal do erro
+        int dir = (error > 0) ? HIGH : LOW;
+        digitalWrite(dirPin, dir);
 
-        // CALCULO DO CAMINHO MAIS CURTO EM 360 GRAUS
-        float diff = targetAngle - currentRawAngle;
+        // 7. Controle Proporcional: Acelera se estiver longe, freia se estiver perto
+        float targetSpeed = 200.0f + (abs(error) * 10.0f); 
+        if (targetSpeed > 3000.0f) targetSpeed = 3000.0f; // Limite máximo
         
-        // Normaliza a diferença para o intervalo [-180, 180] (Caminho mais curto!)
-        while (diff < -180.0f) diff += 360.0f;
-        while (diff > 180.0f) diff -= 360.0f;
+        currentSpeed = (0.2f * targetSpeed) + (0.8f * currentSpeed); // Rampa suave
 
-        // Zona morta de 0.8 graus para o motor não ficar chiando/vibrando no lugar
-        if (fabs(diff) < 0.8f) return;
-
-        // Se o leme foi arrastado pela água para longe do targetAngle, corrige pelo caminho mais curto!
-        digitalWrite(dirPin, (diff > 0) ? HIGH : LOW);
-
-        float speed = MIN_STEP_SPEED + (fabs(diff) / 30.0f) * (MAX_STEP_SPEED - MIN_STEP_SPEED);
-        speed = constrain(speed, MIN_STEP_SPEED, MAX_STEP_SPEED);
-        
-        unsigned long interval = (unsigned long)(1000000.0f / speed);
-        unsigned long now = micros();
-        if (now - lastStepMicros >= interval) {
-            digitalWrite(stepPin, HIGH);
-            delayMicroseconds(3);
+        // 8. Gera o passo no tempo correto
+        unsigned long interval = (unsigned long)(1000000.0f / currentSpeed);
+        if (micros() - lastStepMicros >= interval) {
+            digitalWrite(stepPin, HIGH); 
+            delayMicroseconds(3); 
             digitalWrite(stepPin, LOW);
-            lastStepMicros = now;
+            lastStepMicros = micros();
+            }
         }
-    }
-
-    float getAngle() const { return currentRawAngle; }
 };
 
 class PropulsionSystem {
@@ -530,183 +371,233 @@ public:
 };
 
 // ======================================================================
-// 4. CLASSE SUPERVISOR (Máquina de Estados)
+// 4. MÁQUINA DE ESTADOS
 // ======================================================================
-enum SystemState { INIT, WAIT_CONN, IDLE, RUNNING_RADIO, RUNNING_PS4, FAULT };
+
+// 4.1. Definimos os Estados da Máquina (O que o robô está fazendo)
+enum class SysState { 
+    INIT,           // Ligando / Sem sinal de rádio ainda
+    STANDBY,        // Rádio conectado, controles no neutro
+    ACTIVE,         // Em movimento
+    FAULT           // Erro Crítico (Segurança ativada ou Perda de Sinal)
+};
+
+// 2. Definimos os Códigos de Erro (O que deu errado)
+enum class ErrorCode { 
+    OK, 
+    NO_LINK,        // Perda do Rádio (Failsafe)
+    OVERCURRENT,    // Corrente do motor muito alta
+    MOTOR_STALL     // Motor travado mecanicamente
+};
 
 class SystemSupervisor {
 private:
-    SystemState state = INIT;
+    SysState state = SysState::INIT;
+    ErrorCode lastError = ErrorCode::OK;
+
+    // Controladores de tempo para evitar falsos-positivos de falha
+    unsigned long overcurrentStartTime = 0;
+    unsigned long stallStartTime = 0;
+
+    // Configurações de Segurança do seu Robô (Ajuste conforme os testes físicos)
+    const float MAX_CURRENT_AMPS = 30.0f; 
+    const unsigned long OVERCURRENT_DELAY_MS = 500; // Meio segundo acima do limite = Falha
+    const float STALL_THROTTLE_MIN = 0.5f;          // 50% de acelerador...
+    const float STALL_RPM_MAX = 5.0f;               // ...com RPM quase zero...
+    const unsigned long STALL_DELAY_MS = 1000;      // ...por 1 segundo = Travamento (Stall)
 
 public:
-    SystemState getState() const { return state; }
+    SysState getState() const { return state; }
+    ErrorCode getError() const { return lastError; }
 
+    // Opcional: Útil para jogar no Gráfico/Telemetria e saber exatamente o que está rolando
     String getStateString() const {
         switch(state) {
-            case INIT: return "Inicializando";
-            case WAIT_CONN: return "Aguardando Controle";
-            case IDLE: return "Pronto (IDLE)";
-            case RUNNING_RADIO: return "Operando (SBUS)";
-            case RUNNING_PS4: return "Operando (PS4 BT)";
-            case FAULT: return "FALHA / Failsafe";
+            case SysState::INIT: return "Inicializando";
+            case SysState::STANDBY: return "Pronto (IDLE)";
+            case SysState::ACTIVE: return "Operando";
+            case SysState::FAULT: 
+                if (lastError == ErrorCode::NO_LINK) return "FALHA: Sem Radio";
+                if (lastError == ErrorCode::OVERCURRENT) return "FALHA: Sobrecorrente";
+                if (lastError == ErrorCode::MOTOR_STALL) return "FALHA: Motor Travado";
+                return "FALHA: Desconhecida";
             default: return "Desconhecido";
         }
     }
 
-    void update(RadioControl& radio, PS4DebugControl& ps4, PropulsionSystem& motor) {
-        bool hasRadio = radio.isConnected();
-        bool hasPS4 = ps4.isConnected();
+    void update(bool hasRadio, float throttleRadio, float current, float rpm) {
+        
+        // =========================================================
+        // 1. CAMADA DE SEGURANÇA (RODA SEMPRE, IGNORA O RESTO)
+        // =========================================================
+        
+        // A. Checagem de Falta de Comunicação (Failsafe Instantâneo)
+        if (!hasRadio && state != SysState::INIT) {
+            triggerFault(ErrorCode::NO_LINK);
+            return;
+        }
 
+        // B. Checagem de Sobrecorrente (Com filtro de tempo para ignorar picos rápidos)
+        if (current > MAX_CURRENT_AMPS) {
+            if (overcurrentStartTime == 0) overcurrentStartTime = millis();
+            else if (millis() - overcurrentStartTime > OVERCURRENT_DELAY_MS) {
+                triggerFault(ErrorCode::OVERCURRENT);
+                return;
+            }
+        } else {
+            overcurrentStartTime = 0; // Reseta se a corrente baixar
+        }
+
+        // C. Checagem de Travamento (Acelerando muito, mas roda não gira)
+        if (abs(throttleRadio) > STALL_THROTTLE_MIN && rpm < STALL_RPM_MAX) {
+            if (stallStartTime == 0) stallStartTime = millis();
+            else if (millis() - stallStartTime > STALL_DELAY_MS) {
+                triggerFault(ErrorCode::MOTOR_STALL);
+                return;
+            }
+        } else {
+            stallStartTime = 0; // Reseta se soltar o acelerador ou a roda voltar a girar
+        }
+
+        // =========================================================
+        // 2. MÁQUINA DE ESTADOS LÓGICA (Só roda se a segurança estiver OK)
+        // =========================================================
         switch (state) {
-            case INIT:
-                motor.disable(); state = WAIT_CONN;
+            case SysState::INIT:
+                if (hasRadio) state = SysState::STANDBY;
                 break;
-            case WAIT_CONN:
-                if (hasPS4 || hasRadio) state = IDLE;
+
+            case SysState::STANDBY:
+                // Sai do modo de espera se o usuário acelerar
+                if (abs(throttleRadio) > 0.05f) {
+                    state = SysState::ACTIVE;
+                }
                 break;
-            case IDLE:
-            if (!hasRadio && !hasPS4) state = FAULT;
-            // Se mexer o acelerador OU o leme, entra em operação:
-            else if (hasPS4 && (abs(ps4.getThrottle()) > 0.05f || abs(ps4.getSteering()) > 0.05f)) { 
-                motor.enable(); state = RUNNING_PS4; 
-            }
-            else if (hasRadio && (abs(radio.getThrottle()) > 0.05f || abs(radio.getSteering()) > 0.05f)) { 
-                motor.enable(); state = RUNNING_RADIO; 
-            }
-            break;
-            case RUNNING_RADIO:
-                if (!hasRadio) { motor.disable(); state = FAULT; }
-                else if (abs(radio.getThrottle()) < 0.05f) { motor.disable(); state = IDLE; }
+
+            case SysState::ACTIVE:
+                // Volta para o modo de espera se soltar o acelerador
+                if (abs(throttleRadio) <= 0.05f) {
+                    state = SysState::STANDBY;
+                }
                 break;
-            case RUNNING_PS4:
-                if (!hasPS4) { motor.disable(); state = FAULT; }
-                else if (abs(ps4.getThrottle()) < 0.05f) { motor.disable(); state = IDLE; }
-                break;
-            case FAULT:
-                motor.disable();
-                if ((hasRadio && abs(radio.getThrottle()) < 0.05f) || (hasPS4 && abs(ps4.getThrottle()) < 0.05f)) {
-                    state = IDLE;
+
+            case SysState::FAULT:
+                // ROTINA DE RECUPERAÇÃO DE FALHA
+                // Para sair da falha, o erro físico precisa sumir E o usuário deve soltar o acelerador (zerar)
+                bool safeToRecover = (lastError == ErrorCode::NO_LINK && hasRadio) || 
+                                     (lastError != ErrorCode::NO_LINK); 
+
+                if (safeToRecover && abs(throttleRadio) <= 0.05f) {
+                    lastError = ErrorCode::OK;
+                    state = SysState::STANDBY;
+                    overcurrentStartTime = 0;
+                    stallStartTime = 0;
                 }
                 break;
         }
     }
+
+private:
+    void triggerFault(ErrorCode code) {
+        state = SysState::FAULT;
+        lastError = code;
+    }
 };
 
-// ======================================================================
-// INSTÂNCIAS GLOBAIS 
-// ======================================================================
+// Instâncias Globais
 RadioControl radio;
-PS4DebugControl ps4;
 SensorSuite sensors;
 SteeringSystem steering(STEP_PIN, DIR_PIN, EN_PIN);
 PropulsionSystem propulsion;
 SystemSupervisor supervisor;
-WebDashboard dashboard;
+SerialTelemetry telemetry; 
 
 // ======================================================================
-// TASKS DO FREERTOS
+// TASKS LIVRES (FreeRTOS)
+// ======================================================================
+// ======================================================================
+// TASKS LIVRES (FreeRTOS) - CORRIGIDAS COM DELAY ABSOLUTO
 // ======================================================================
 void commsTask(void *pvParameters) {
+    TickType_t xLastWakeTime = xTaskGetTickCount();
     while (1) {
         radio.update();
-        ps4.update();
-        vTaskDelay(pdMS_TO_TICKS(10)); 
-    }
-}
-
-void sensorTask(void *pvParameters) {
-    while (1) {
-        sensors.update();
-        vTaskDelay(pdMS_TO_TICKS(20)); 
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(10)); // 100 Hz é suficiente para o SBUS
     }
 }
 
 void controlTask(void *pvParameters) {
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = pdMS_TO_TICKS(20); // Cravado em 50Hz para PID e Integração
+
     while (1) {
-        supervisor.update(radio, ps4, propulsion);
+        sensors.update();
 
-        float activeThrottle = 0.0f;
-        float activeSteering = 0.0f;
+        supervisor.update(
+            radio.isConnected(), 
+            radio.getThrottle(),
+            sensors.getCurrent(), 
+            sensors.getRPM()
+        );
 
-        if (supervisor.getState() == RUNNING_PS4) {
-            activeThrottle = ps4.getThrottle();
-            activeSteering = ps4.getSteering();
-        } else if (supervisor.getState() == RUNNING_RADIO) {
-            activeThrottle = radio.getThrottle();
-            activeSteering = radio.getSteering();
+        if (supervisor.getState() == SysState::ACTIVE || supervisor.getState() == SysState::STANDBY) {
+            propulsion.update(radio.getThrottle(), sensors.getCurrent(), sensors.getRPM());
+            // REMOVIDA A CHAMADA DO LEME DAQUI. Ela pertence apenas à steeringTask.
+        } else {
+            propulsion.disable();
         }
 
-        propulsion.update(activeThrottle, sensors.getCurrent(), sensors.getRPM());
-        steering.setTarget(activeSteering);
-
-        vTaskDelay(pdMS_TO_TICKS(20)); // 50Hz
+        vTaskDelayUntil(&xLastWakeTime, xFrequency); 
     }
 }
 
 void steeringTask(void *pvParameters) {
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = pdMS_TO_TICKS(1); // 1000 Hz - Permite passos rápidos sem travar
+
     while (1) {
-        // 1. Atualiza a leitura contínua do encoder magnético
-        steering.updateAngleFromEncoder(sensors.getAngle());
-        
-        // 2. Executa o movimento de passos (sem argumentos!)
-        steering.stepUpdate(); 
-        
-        vTaskDelay(pdMS_TO_TICKS(1)); // ~1000Hz
+        // Removemos o "while" bloqueante daqui. 
+        // A task acorda, atualiza 1 passo, e dorme entregando a CPU de volta.
+        if (supervisor.getState() == SysState::ACTIVE || supervisor.getState() == SysState::STANDBY) {
+            steering.stepUpdate(radio.getSteering(), sensors.getAngle());
+        }
+        vTaskDelayUntil(&xLastWakeTime, xFrequency); 
     }
 }
 
 void telemetryTask(void *pvParameters) {
+    TickType_t xLastWakeTime = xTaskGetTickCount();
     while (1) {
-        float activeX = 0.0f;
-        float activeY = 0.0f;
-
-        // Captura o manche ativo para enviar à tela
-        if (supervisor.getState() == RUNNING_PS4 || ps4.isConnected()) {
-            activeX = ps4.getSteering();
-            activeY = ps4.getThrottle();
-        } else if (supervisor.getState() == RUNNING_RADIO || radio.isConnected()) {
-            activeX = radio.getSteering();
-            activeY = radio.getThrottle();
-        }
-
-        dashboard.sendData(
+        telemetry.sendData(
             sensors.getCurrent(), 
             sensors.getRPM(), 
             sensors.getAngle(), 
-            supervisor.getStateString(),
-            activeX,
-            activeY
+            (int)supervisor.getState(), 
+            radio.getThrottle(),
+            sensors.getAccelX(),
+            sensors.getVelKmh()
         );
-        
-        vTaskDelay(pdMS_TO_TICKS(200)); // 5Hz (ótimo para não congestionar o ESP32)
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(100)); // 10 Hz para a serial
     }
 }
 
-// ======================================================================
-// SETUP E LOOP
-// ======================================================================
 void setup() {
     Serial.begin(115200);
-    Serial.println("Inicializando Sistema Embarcado...");
-
+    TelemUART.begin(115200, SERIAL_8N1, -1, TELEM_TX_PIN);
+    
     i2cMutex = xSemaphoreCreateMutex();
+    
     radio.begin();
-    ps4.begin("1A:2B:3C:4D:5E:6F"); // COLOQUE SEU MAC ADDRESS REAL AQUI
     sensors.begin();
     steering.begin();
     propulsion.begin();
-    dashboard.begin();
 
-    steering.calibrateCenter(sensors.getAngle()); // com leme fisicamente centralizado antes de ligar
-    xTaskCreatePinnedToCore(steeringTask, "Leme", 2048, NULL, 3, NULL, 1);
-
-    xTaskCreatePinnedToCore(commsTask, "Comms", 4096, NULL, 3, NULL, 0);
-    xTaskCreatePinnedToCore(sensorTask, "Sensores", 2048, NULL, 2, NULL, 0);
-    
-    xTaskCreatePinnedToCore(controlTask, "Controle", 4096, NULL, 4, NULL, 1);
-    xTaskCreatePinnedToCore(telemetryTask, "Telemetria", 4096, NULL, 1, NULL, 1);
+    xTaskCreatePinnedToCore(commsTask, "Comms", 3072, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(controlTask, "Control", 4096, NULL, 4, NULL, 1);
+    xTaskCreatePinnedToCore(steeringTask, "Steer", 2048, NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(telemetryTask, "Telem", 3072, NULL, 1, NULL, 0);
 }
 
 void loop() {
-    vTaskDelete(NULL); // Libera o loop() para o FreeRTOS
+    vTaskDelete(NULL); 
 }
