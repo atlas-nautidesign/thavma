@@ -721,7 +721,7 @@ void telemetryTask(void *pvParameters) {
 
 void setup() {
     Serial.begin(115200);
-    TelemUART.begin(115200, SERIAL_8N1, -1, TELEM_TX_PIN);
+    TelemUART.begin(57600, SERIAL_8N1, -1, TELEM_TX_PIN);
     
     i2cMutex = xSemaphoreCreateMutex();
     
