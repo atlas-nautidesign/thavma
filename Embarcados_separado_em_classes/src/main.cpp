@@ -10,8 +10,13 @@
 // ======================================================================
 // PINOS CONFIGURADOS
 // ======================================================================
+<<<<<<< HEAD
+#define RX_PIN 16 //controle
+#define TX_PIN 5 //telemetria
+=======
 #define SBUS_RX_PIN 16
 #define TELEM_TX_PIN 4  // Serial1 TX enviando os dados do gráfico
+>>>>>>> 077eabec299ad7739b0c82b251d82049547a9b54
 #define RPWM_PIN 26
 #define LPWM_PIN 27
 #define REN_PIN 17      // Habilita BTS7960 (Direita)
@@ -24,7 +29,17 @@
 #define DIR_PIN 19 
 #define EN_PIN 21
 #define ENCODER_HOLES 28.0f
+<<<<<<< HEAD
+#define MAX_MOTOR_RPM 3000.0f // Ajuste para a velocidade máxima real do motor
+
+SemaphoreHandle_t i2cMutex; // falg semaforo evitar conflito i2c
+HardwareSerial RadioUART(2);
+bfs::SbusRx sbus_rx(&RadioUART, RX_PIN, TX_PIN, true); 
+
+HardwareSerial Telemetria(1); //define o pino da telemetria pra UART1
+=======
 #define MAX_MOTOR_RPM 2900.0f
+>>>>>>> 077eabec299ad7739b0c82b251d82049547a9b54
 
 // Mutex e variável unificada para o leitor de RPM
 volatile unsigned long rpmPulses = 0;
@@ -583,8 +598,15 @@ void telemetryTask(void *pvParameters) {
 
 void setup() {
     Serial.begin(115200);
+<<<<<<< HEAD
+    Serial.println("Inicializando Sistema Embarcado...");
+
+    Telemetria.begin(57600, SERIAL_8N1, -1, TX_PIN); //inicializa fisicamente o pino na UART
+
+=======
     TelemUART.begin(115200, SERIAL_8N1, -1, TELEM_TX_PIN);
     
+>>>>>>> 077eabec299ad7739b0c82b251d82049547a9b54
     i2cMutex = xSemaphoreCreateMutex();
     
     radio.begin();
