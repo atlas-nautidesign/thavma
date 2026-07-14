@@ -75,26 +75,39 @@ public:
     }
 
     void update() {
-        // CORREÇÃO AQUI: 'while' esvazia o buffer e garante latência zero
         while (sbus_rx.Read()) {
             bfs::SbusData data = sbus_rx.data();
-            failsafe = data.failsafe;
             
-            // Só atualizamos os controles se o receptor não reportar falha de link
-            if (!failsafe) {
-                connected = true;
-                lastPacket = millis();
-                steering = normalize(data.ch[0], 550, 1220, 1925, 40);
-                throttle = normalize(data.ch[2], 320, 960, 1745, 120);
+            // CORREÇÃO 1: Se houver Failsafe OU Perda de Quadro (lost_frame), corta tudo imediatamente!
+            if (data.failsafe || data.lost_frame) {
+                failsafe = true;
+                connected = false;
+                throttle = 0.0f;  // Força o zero nas variáveis internas na hora
+                steering = 0.0f;
+            } else {
+                // CORREÇÃO 2: Filtro de Sanidade Bruto. 
+                // Se os canais caírem para perto de zero, é ruído de desligamento.
+                if (data.ch[0] < 100 || data.ch[2] < 100) {
+                    throttle = 0.0f;
+                    steering = 0.0f;
+                } else {
+                    // Sinal perfeitamente saudável recebido
+                    connected = true;
+                    failsafe = false;
+                    lastPacket = millis();
+                    
+                    steering = normalize(data.ch[0], 550, 1220, 1925, 40);
+                    throttle = -normalize(data.ch[2], 320, 960, 1745, 120);
+                }
             }
         }
 
-        // Timeout de 100ms - Resposta rápida de segurança
+        // Timeout de 30ms - Resposta rápida de segurança se o receptor sumir do mapa
         if (millis() - lastPacket > 30 ) {
             connected = false;
             failsafe = true;
-            throttle = 0.0f;  // Por segurança, zera fisicamente a variável
-            steering = 0.0f;  // Zera a direção também para não travar virado
+            throttle = 0.0f;  
+            steering = 0.0f;  
         }
     }
 
@@ -108,20 +121,23 @@ public:
 // ======================================================================
 class SerialTelemetry {
 public:
-    void sendData(float current, float rpm, float angle, int state, float throttle, float steering, float accelX, float velKmh) {
-        // Agora temos 8 marcadores (%) e 8 variáveis sendo passadas
-        TelemUART.printf("Corrente_A:%.2f,RPM:%.0f,Angulo_Graus:%.1f,Estado_Erro:%d,Acelerador_Pct:%.0f,Direcao_Pct:%.0f,Aceleracao_ms2:%.2f,Vel_Kmh:%.2f\n", 
-                         current, 
+    // Adicionado 'currentDir' no final
+    void sendData(float current, float rpm, float angle, int state, float throttle, float steering, float currentPWM, int currentDir) {
+        
+        // Adicionado ',Sentido:%d' no final da string do printf
+        TelemUART.printf("Corrente_A:%.2f,RPM:%.0f,Angulo_Graus:%.1f,Estado_Erro:%d,Acelerador_Pct:%.0f,Direcao_Pct:%.0f, (aqui) ,PWM_Atual:%.0f,Sentido:%d\n", 
+                         current,                                                                                                   //Aceleracao_ms2:%.2f,Vel_Kmh:%.2f
                          rpm, 
                          angle, 
                          state, 
                          throttle * 100.0f, 
-                         steering * 100.0f, // Adicionado para bater com Direcao_Pct
-                         accelX, 
-                         velKmh);
+                         steering * 100.0f, 
+                         //accelX, 
+                         //velKmh,
+                         currentPWM,
+                         currentDir); // 1 = Frente, -1 = Ré
     }
 };
-
 // ---------------------------------------------------------
 // 3.1 Sensor de Corrente (ACS712)
 // ---------------------------------------------------------
@@ -428,15 +444,24 @@ public:
         }
 };
 
+// ======================================================================
+// 4. PROPULSÃO (BLINDADA: RODA LIVRE + DEAD-TIME DE 500ms)
+// ======================================================================
 class PropulsionSystem {
 private:
-    float targetRPM = 0.0f;
+    float currentPWM = 0.0f; 
     float maxCurrent = 28.0f; 
     bool enabled = false;
 
-    // PID
-    float kp = 0.1f, ki = 0.05f, kd = 0.01f;  // ajustar confore for
-    float integral = 0.0f, prevError = 0.0f;
+    int currentDir = 1;
+    bool isReversing = false;
+    uint32_t reverseStartTime = 0;
+    const uint32_t REVERSE_DELAY_MS = 3000; // 3 segundos rígidos de repouso absoluto
+
+    // Controle de Dead-Time (Tempo Morto) dos Enables
+    bool bridgeActive = false;
+    uint32_t lastBridgeOffTime = 0;
+    const uint32_t DEAD_TIME_MS = 1000; // 1 segundos de proteção física
 
 public:
     void begin() {
@@ -447,64 +472,140 @@ public:
     }
 
     void enable() { enabled = true; }
+    
     void disable() { 
         enabled = false; 
-        targetRPM = 0.0f;
-        integral = 0.0f;
+        currentPWM = 0.0f;
+        isReversing = false;
+        
+        // Registra o momento do desligamento para o Dead-Time
+        if (bridgeActive) {
+            bridgeActive = false;
+            lastBridgeOffTime = millis();
+        }
+        
+        // ORDEM SEGURA: Zera o sinal antes de derrubar o Enable
         ledcWrite(0, 0); ledcWrite(1, 0);
         digitalWrite(REN_PIN, LOW); digitalWrite(LEN_PIN, LOW);
     }
 
-    float getTargetRPM() const { return targetRPM; }
+    float getCurrentPWM() const { return currentPWM; }
 
-    void update(float inputThrottle, float measuredCurrent, float measuredRPM) {
-        // Se o piloto inverteu o sentido do manche:
-        static int lastdirection=0;
-        int direction = (inputThrottle >= 0) ? 1 : -1;
-        if (direction != lastdirection) {
-            targetRPM = 0.0f;
-            integral = 0.0f; // Zera o acúmulo do PID para evitar coice
-            // Só permite inverter a ponte H se o RPM real do motor caiu para um valor seguro (< 200 RPM)
-            if (measuredRPM > 200.0f) {
-                ledcWrite(0, 0); ledcWrite(1, 0); // Deixa em roda livre até desacelerar
-                return; 
-            }
-            lastdirection = direction;
-        }
+    void update(float inputThrottle, float measuredCurrent) {
         if (!enabled) { disable(); return; }
 
-        float desiredRPM = abs(inputThrottle) * MAX_MOTOR_RPM;
-        float step = 50.0f; 
+        float targetPWM = abs(inputThrottle) * 255.0f;
         
-        if (desiredRPM > targetRPM) targetRPM = min(targetRPM + step, desiredRPM);
-        else if (desiredRPM < targetRPM) targetRPM = max(targetRPM - step, desiredRPM);
-
-        float error = targetRPM - measuredRPM;
-        integral = constrain(integral + error, -1000.0f, 1000.0f);
-        float derivative = error - prevError;
-        prevError = error;
-
-        float pidOutput = (kp * error) + (ki * integral) + (kd * derivative);
-        
-        if (fabs(measuredCurrent) > maxCurrent) {
-            pidOutput *= 0.5f; 
-            integral *= 0.8f;  
+        // 1. DETERMINAÇÃO DA DIREÇÃO ALVO (Evita o bug do zero do joystick)
+        int requestedDir = currentDir;
+        if (targetPWM >= 5.0f) {
+            requestedDir = (inputThrottle > 0.0f) ? 1 : -1;
+        } else if (isReversing) {
+            // Se já está no meio do processo de reversão, mantém o alvo da reversão
+            // (direção oposta) mesmo se o piloto soltar o joystick no zero.
+            requestedDir = -currentDir;
+        } else {
+            targetPWM = 0.0f;
         }
 
-        int finalPWM = constrain((int)pidOutput, 0, 255);
-        
-        if (targetRPM > 100.0f && finalPWM > 5) {
-            digitalWrite(REN_PIN, HIGH); digitalWrite(LEN_PIN, HIGH);
-            if (direction > 0) {
-                ledcWrite(0, finalPWM); ledcWrite(1, 0);
-            } else {
-                ledcWrite(0, 0); ledcWrite(1, finalPWM);
+        // =========================================================
+        // 2. LÓGICA DE INVERSÃO COM PROTEÇÃO RÍGIDA DE CORRENTE
+        // =========================================================
+        if (requestedDir != currentDir) {
+            // Caso Especial: Se o motor já estava parado há mais de 2s, 
+            // a inversão pode ser instantânea (não há risco de tranco físico)
+            if (!bridgeActive && (millis() - lastBridgeOffTime >= REVERSE_DELAY_MS)) {
+                currentDir = requestedDir;
+                isReversing = false;
+            } 
+            else {
+                // Se o motor estava ativo ou parou há muito pouco tempo:
+                if (!isReversing) {
+                    isReversing = true;
+                    reverseStartTime = millis();
+                }
+
+                // FORÇA O MOTOR A MORRER IMEDIATAMENTE (Corta PWM e zera rampa)
+                targetPWM = 0.0f; 
+                currentPWM = 0.0f; 
+
+                // Só libera a nova direção após decorridos os 2 segundos de silêncio absoluto
+                if (millis() - reverseStartTime >= REVERSE_DELAY_MS) {
+                    currentDir = requestedDir;
+                    isReversing = false;
+                }
             }
         } else {
-            ledcWrite(0, 0); ledcWrite(1, 0);
-            digitalWrite(REN_PIN, LOW); digitalWrite(LEN_PIN, LOW);
+            // Se o piloto desistiu da ré e voltou para o sentido original,
+            // cancela o bloqueio de reversão imediatamente.
+            isReversing = false;
+        }
+
+        // =========================================================
+        // 3. RAMPA DE ACELERAÇÃO (Soft Start)
+        // =========================================================
+        float stepUp = 2.0f;   
+        float stepDown = 5.0f;  // rampa super mega hiper suave de desaceleração para não travar o motor
+
+        if (targetPWM > currentPWM) {
+            currentPWM = min(currentPWM + stepUp, targetPWM);
+        } else if (targetPWM < currentPWM) {
+            currentPWM = max(currentPWM - stepDown, targetPWM);
+        }
+
+        // =========================================================
+        // 4. SEGURANÇA CONTRA SOBRECORRENTE
+        // =========================================================
+        if (fabs(measuredCurrent) > maxCurrent) {
+            currentPWM *= 0.5f; 
+        }
+
+        int finalPWM = constrain((int)currentPWM, 0, 255);
+        
+        // =========================================================
+        // 5. ACIONAMENTO COM DEAD-TIME (Proteção física da Ponte-H)
+        // =========================================================
+        if (finalPWM > 5) {
+            if (!bridgeActive) {
+                if (millis() - lastBridgeOffTime >= DEAD_TIME_MS) {
+                    // Ativa os pinos de Enable PRIMEIRO
+                    digitalWrite(REN_PIN, HIGH); 
+                    digitalWrite(LEN_PIN, HIGH);
+                    bridgeActive = true;
+                } else {
+                    // Segura o PWM em 0 enquanto o tempo de carência (Dead-Time) não passa
+                    finalPWM = 0;
+                    currentPWM = 0.0f; 
+                }
+            }
+        } else {
+            if (bridgeActive) {
+                bridgeActive = false;
+                lastBridgeOffTime = millis();
+            }
+        }
+
+        // =========================================================
+        // 6. ESCRITA FINAL NOS PINOS (Direcionamento correto)
+        // =========================================================
+        if (bridgeActive) {
+            if (currentDir > 0) {
+                ledcWrite(1, 0);         // Garante canal oposto zerado
+                ledcWrite(0, finalPWM);  // Aplica PWM no lado ativo (R_PWM)
+            } else {
+                ledcWrite(0, 0);         // Garante canal oposto zerado
+                ledcWrite(1, finalPWM);  // Aplica PWM no lado ativo (L_PWM)
+            }
+        } else {
+            // Estado de repouso absoluto ou Dead-Time ativo
+            ledcWrite(0, 0); 
+            ledcWrite(1, 0);
+            digitalWrite(REN_PIN, LOW); 
+            digitalWrite(LEN_PIN, LOW);
         }
     }
+   
+    int getCurrentDir() const { return currentDir; }
 };
 
 // ======================================================================
@@ -513,41 +614,31 @@ public:
 
 // 4.1. Definimos os Estados da Máquina (O que o robô está fazendo)
 enum class SysState { 
-    INIT,           // Ligando / Sem sinal de rádio ainda
-    STANDBY,        // Rádio conectado, controles no neutro
-    ACTIVE,         // Em movimento
-    FAULT           // Erro Crítico (Segurança ativada ou Perda de Sinal)
+    INIT, 
+    STANDBY, 
+    ACTIVE, 
+    FAULT 
 };
 
-// 2. Definimos os Códigos de Erro (O que deu errado)
 enum class ErrorCode { 
     OK, 
-    NO_LINK,        // Perda do Rádio (Failsafe)
-    OVERCURRENT,    // Corrente do motor muito alta
-    MOTOR_STALL     // Motor travado mecanicamente
+    NO_LINK, 
+    OVERCURRENT
 };
 
 class SystemSupervisor {
 private:
     SysState state = SysState::INIT;
     ErrorCode lastError = ErrorCode::OK;
-
-    // Controladores de tempo para evitar falsos-positivos de falha
     unsigned long overcurrentStartTime = 0;
-    unsigned long stallStartTime = 0;
 
-    // Configurações de Segurança do seu Robô (Ajuste conforme os testes físicos)
     const float MAX_CURRENT_AMPS = 30.0f; 
-    const unsigned long OVERCURRENT_DELAY_MS = 500; // Meio segundo acima do limite = Falha
-    const float STALL_THROTTLE_MIN = 0.5f;          // 50% de acelerador...
-    const float STALL_RPM_MAX = 5.0f;               // ...com RPM quase zero...
-    const unsigned long STALL_DELAY_MS = 1000;      // ...por 1 segundo = Travamento (Stall)
+    const unsigned long OVERCURRENT_DELAY_MS = 500; 
 
 public:
     SysState getState() const { return state; }
     ErrorCode getError() const { return lastError; }
 
-    // Opcional: Útil para jogar no Gráfico/Telemetria e saber exatamente o que está rolando
     String getStateString() const {
         switch(state) {
             case SysState::INIT: return "Inicializando";
@@ -556,25 +647,20 @@ public:
             case SysState::FAULT: 
                 if (lastError == ErrorCode::NO_LINK) return "FALHA: Sem Radio";
                 if (lastError == ErrorCode::OVERCURRENT) return "FALHA: Sobrecorrente";
-                if (lastError == ErrorCode::MOTOR_STALL) return "FALHA: Motor Travado";
                 return "FALHA: Desconhecida";
             default: return "Desconhecido";
         }
     }
 
-    void update(bool hasRadio, float throttleRadio, float current, float rpm) {
+    // Agora o update não quer saber de RPM nem de PWM antigo
+    void update(bool hasRadio, float throttleRadio, float current) {
         
-        // =========================================================
-        // 1. CAMADA DE SEGURANÇA (RODA SEMPRE, IGNORA O RESTO)
-        // =========================================================
-        
-        // A. Checagem de Falta de Comunicação (Failsafe Instantâneo)
+        // 1. GESTÃO DE FALHAS CRÍTICAS
         if (!hasRadio && state != SysState::INIT) {
             triggerFault(ErrorCode::NO_LINK);
             return;
         }
 
-        // B. Checagem de Sobrecorrente (Com filtro de tempo para ignorar picos rápidos)
         if (current > MAX_CURRENT_AMPS) {
             if (overcurrentStartTime == 0) overcurrentStartTime = millis();
             else if (millis() - overcurrentStartTime > OVERCURRENT_DELAY_MS) {
@@ -582,45 +668,24 @@ public:
                 return;
             }
         } else {
-            overcurrentStartTime = 0; // Reseta se a corrente baixar
+            overcurrentStartTime = 0;
         }
 
-        // C. Checagem de Travamento (Acelerando muito, mas roda não gira)
-        if (abs(throttleRadio) > STALL_THROTTLE_MIN && rpm < STALL_RPM_MAX) {
-            if (stallStartTime == 0) stallStartTime = millis();
-            else if (millis() - stallStartTime > STALL_DELAY_MS) {
-                triggerFault(ErrorCode::MOTOR_STALL);
-                return;
-            }
-        } else {
-            stallStartTime = 0; // Reseta se soltar o acelerador ou a roda voltar a girar
-        }
-
-        // =========================================================
-        // 2. MÁQUINA DE ESTADOS LÓGICA (Só roda se a segurança estiver OK)
-        // =========================================================
+        // 2. MÁQUINA DE ESTADOS DA MALHA ABERTA
         switch (state) {
             case SysState::INIT:
                 if (hasRadio) state = SysState::STANDBY;
                 break;
 
             case SysState::STANDBY:
-                // Sai do modo de espera se o usuário acelerar
-                if (abs(throttleRadio) > 0.05f) {
-                    state = SysState::ACTIVE;
-                }
+                if (abs(throttleRadio) > 0.05f) state = SysState::ACTIVE;
                 break;
 
             case SysState::ACTIVE:
-                // Volta para o modo de espera se soltar o acelerador
-                if (abs(throttleRadio) <= 0.05f) {
-                    state = SysState::STANDBY;
-                }
+                if (abs(throttleRadio) <= 0.05f) state = SysState::STANDBY;
                 break;
 
             case SysState::FAULT:
-                // ROTINA DE RECUPERAÇÃO DE FALHA
-                // Para sair da falha, o erro físico precisa sumir E o usuário deve soltar o acelerador (zerar)
                 bool safeToRecover = (lastError == ErrorCode::NO_LINK && hasRadio) || 
                                      (lastError != ErrorCode::NO_LINK); 
 
@@ -628,7 +693,6 @@ public:
                     lastError = ErrorCode::OK;
                     state = SysState::STANDBY;
                     overcurrentStartTime = 0;
-                    stallStartTime = 0;
                 }
                 break;
         }
@@ -665,21 +729,21 @@ void commsTask(void *pvParameters) {
 
 void controlTask(void *pvParameters) {
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    const TickType_t xFrequency = pdMS_TO_TICKS(20); // Cravado em 50Hz para PID e Integração
+    const TickType_t xFrequency = pdMS_TO_TICKS(20); // 50Hz cravados
 
     while (1) {
-        sensors.update();
+        sensors.update(); // Atualiza corrente do ACS e ângulo do leme
 
+        // Supervisor atualizado apenas com o essencial de malha aberta
         supervisor.update(
             radio.isConnected(), 
             radio.getThrottle(),
-            sensors.getCurrent(), 
-            sensors.getRPM()
+            sensors.getCurrent()
         );
 
         if (supervisor.getState() == SysState::ACTIVE || supervisor.getState() == SysState::STANDBY) {
-            propulsion.update(radio.getThrottle(), sensors.getCurrent(), sensors.getRPM());
-            // REMOVIDA A CHAMADA DO LEME DAQUI. Ela pertence apenas à steeringTask.
+            propulsion.enable();
+            propulsion.update(radio.getThrottle(), sensors.getCurrent());
         } else {
             propulsion.disable();
         }
@@ -707,15 +771,15 @@ void telemetryTask(void *pvParameters) {
     while (1) {
         telemetry.sendData(
             sensors.getCurrent(), 
-            sensors.getRPM(), 
+            0.0f,                       // <--- Envia RPM zerado fixo para manter a estrutura do log
             sensors.getAngle(), 
             (int)supervisor.getState(), 
             radio.getThrottle(),
             radio.getSteering(), 
-            sensors.getAccelX(),
-            sensors.getVelKmh()
+            propulsion.getCurrentPWM(),
+            propulsion.getCurrentDir() 
         );
-        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(100)); // 10 Hz para a serial
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(100)); 
     }
 }
 
