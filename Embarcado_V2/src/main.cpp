@@ -125,7 +125,7 @@ public:
     void sendData(float current, float rpm, float angle, int state, float throttle, float steering, float currentPWM, int currentDir) {
         
         // Adicionado ',Sentido:%d' no final da string do printf
-        TelemUART.printf("Corrente_A:%.2f,RPM:%.0f,Angulo_Graus:%.1f,Estado_Erro:%d,Acelerador_Pct:%.0f,Direcao_Pct:%.0f, (aqui) ,PWM_Atual:%.0f,Sentido:%d\n", 
+        TelemUART.printf("Corrente_A:%.2f,RPM:%.0f,Angulo_Graus:%.1f,Estado_Erro:%d,Acelerador_Pct:%.0f,Direcao_Pct:%.0f,!aq! ,PWM_Atual:%.0f,Sentido:%d\n", 
                          current,                                                                                                   //Aceleracao_ms2:%.2f,Vel_Kmh:%.2f
                          rpm, 
                          angle, 
@@ -154,13 +154,14 @@ public:
     }
 
     void update() {
-        float sumVoltage = 0.0f;
+        float sumVoltage = 0.0f; /*
         for (int i = 0; i < 10; i++) {
             sumVoltage += analogRead(pin) * (3.3f / 4095.0f);
         }
         // Ajuste a fórmula conforme o modelo do seu ACS (0.68f ou outro fator)
         float instantCurrent = ((sumVoltage / 10.0f) - 1.66666f) / 0.68f; 
         currentFiltered = (0.1f * instantCurrent) + (0.9f * currentFiltered); // Filtro passa-baixa
+        */
     }
 
     float getCurrent() const { return currentFiltered; }
