@@ -548,7 +548,7 @@ public:
         // =========================================================
         // 3. RAMPA DE ACELERAÇÃO (Soft Start)
         // =========================================================
-        float stepUp = 2.0f;   
+        float stepUp = 5.0f;   
         float stepDown = 5.0f;  // rampa super mega hiper suave de desaceleração para não travar o motor
 
         if (targetPWM > currentPWM) {
