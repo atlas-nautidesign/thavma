@@ -445,9 +445,6 @@ public:
         }
 };
 
-// ======================================================================
-// 4. PROPULSÃO (BLINDADA: RODA LIVRE + DEAD-TIME DE 500ms)
-// ======================================================================
 class PropulsionSystem {
 private:
     float currentPWM = 0.0f; 
@@ -458,12 +455,12 @@ private:
     int currentDir = 1;
     bool isReversing = false;
     uint32_t reverseStartTime = 0;
-    const uint32_t REVERSE_DELAY_MS = 3000; // 3 segundos rígidos de repouso absoluto
+    const uint32_t REVERSE_DELAY_MS = 3000; // 3 segundos RÍGIDOS na inversão
 
-    // Controle de Dead-Time (Tempo Morto) dos Enables
+    // Dead-time restaurado conforme solicitado
     bool bridgeActive = false;
     uint32_t lastBridgeOffTime = 0;
-    const uint32_t DEAD_TIME_MS = 1000; // 1 segundos de proteção física
+    const uint32_t DEAD_TIME_MS = 1000; // 1 segundo de proteção extra ao desarmar a ponte
 
 public:
     void begin() {
@@ -480,13 +477,11 @@ public:
         currentPWM = 0.0f;
         isReversing = false;
         
-        // Registra o momento do desligamento para o Dead-Time
         if (bridgeActive) {
             bridgeActive = false;
             lastBridgeOffTime = millis();
         }
         
-        // ORDEM SEGURA: Zera o sinal antes de derrubar o Enable
         ledcWrite(0, 0); ledcWrite(1, 0);
         digitalWrite(REN_PIN, LOW); digitalWrite(LEN_PIN, LOW);
     }
@@ -497,68 +492,71 @@ public:
         if (!enabled) { disable(); return; }
 
         float targetPWM = 0.0f;
-
-        if (abs(inputThrottle) > 0.02f) { // Zona morta do manche (2%)
-            targetPWM = MIN_PWM + abs(inputThrottle) * (255.0f - MIN_PWM);
-        }
-        // 1. DETERMINAÇÃO DA DIREÇÃO ALVO (Evita o bug do zero do joystick)
         int requestedDir = currentDir;
-        if (abs(inputThrottle) > 0.02f) {
-        requestedDir = (inputThrottle > 0.0f) ? 1 : -1;
+
+        // =========================================================
+        // 1. LEITURA DO MANCHE E DIREÇÃO ALVO
+        // =========================================================
+        if (abs(inputThrottle) > 0.02f) { 
+            targetPWM = MIN_PWM + abs(inputThrottle) * (255.0f - MIN_PWM);
+            requestedDir = (inputThrottle > 0.0f) ? 1 : -1;
         } else if (isReversing) {
-            // Se já está no meio do processo de reversão, mantém o alvo da reversão
-            // (direção oposta) mesmo se o piloto soltar o joystick no zero.
             requestedDir = -currentDir;
-        } else {
-            targetPWM = 0.0f;
         }
 
         // =========================================================
-        // 2. LÓGICA DE INVERSÃO COM PROTEÇÃO RÍGIDA DE CORRENTE
+        // 2. LÓGICA DE INVERSÃO (TIMER DE 3s APÓS PARADA)
         // =========================================================
         if (requestedDir != currentDir) {
-            // Caso Especial: Se o motor já estava parado há mais de 2s, 
-            // a inversão pode ser instantânea (não há risco de tranco físico)
-            if (!bridgeActive && (millis() - lastBridgeOffTime >= REVERSE_DELAY_MS)) {
-                currentDir = requestedDir;
-                isReversing = false;
-            } 
-            else {
-                // Se o motor estava ativo ou parou há muito pouco tempo:
-                if (!isReversing) {
-                    isReversing = true;
-                    reverseStartTime = millis();
-                }
+            targetPWM = 0.0f; // Força a parar primeiro
 
-                // FORÇA O MOTOR A MORRER IMEDIATAMENTE (Corta PWM e zera rampa)
-                targetPWM = 0.0f; 
+            if (!isReversing) {
+                isReversing = true;
+                reverseStartTime = 0; 
+            }
 
-                // Só libera a nova direção após decorridos os 2 segundos de silêncio absoluto
-                if (millis() - reverseStartTime >= REVERSE_DELAY_MS) {
+            // O pulo do gato: Timer da ré só começa quando a rampa zerar
+            if (currentPWM <= 0.1f) {
+                if (reverseStartTime == 0) {
+                    reverseStartTime = millis(); 
+                } else if (millis() - reverseStartTime >= REVERSE_DELAY_MS) {
                     currentDir = requestedDir;
                     isReversing = false;
+                    reverseStartTime = 0;
                 }
             }
         } else {
-            // Se o piloto desistiu da ré e voltou para o sentido original,
-            // cancela o bloqueio de reversão imediatamente.
             isReversing = false;
+            reverseStartTime = 0;
         }
 
         // =========================================================
-        // 3. RAMPA DE ACELERAÇÃO (Soft Start)
+        // 3. DEAD-TIME DE SOFTWARE (Proteção Extra)
+        // =========================================================
+        // Se a ponte está desativada, impede a rampa de subir até o tempo passar
+        if (!bridgeActive && (millis() - lastBridgeOffTime < DEAD_TIME_MS)) {
+            targetPWM = 0.0f; // Segura a intenção de acelerar no zero
+        }
+
+        // =========================================================
+        // 4. RAMPA DE ACELERAÇÃO E FRENAGEM
         // =========================================================
         float stepUp = 5.0f;   
-        float stepDown = 5.0f;  // rampa super mega hiper suave de desaceleração para não travar o motor
+        float stepDown = 8.0f;  
 
         if (targetPWM > currentPWM) {
-            currentPWM = min(currentPWM + stepUp, targetPWM);
+            // Pula direto para a tensão útil, evitando o ruído de mosfet armando
+            if (currentPWM < MIN_PWM && targetPWM >= MIN_PWM) {
+                currentPWM = MIN_PWM; 
+            } else {
+                currentPWM = min(currentPWM + stepUp, targetPWM);
+            }
         } else if (targetPWM < currentPWM) {
             currentPWM = max(currentPWM - stepDown, targetPWM);
         }
 
         // =========================================================
-        // 4. SEGURANÇA CONTRA SOBRECORRENTE
+        // 5. SEGURANÇA CONTRA SOBRECORRENTE
         // =========================================================
         if (fabs(measuredCurrent) > maxCurrent) {
             currentPWM *= 0.5f; 
@@ -567,41 +565,28 @@ public:
         int finalPWM = constrain((int)currentPWM, 0, 255);
         
         // =========================================================
-        // 5. ACIONAMENTO COM DEAD-TIME (Proteção física da Ponte-H)
+        // 6. ESCRITA NOS PINOS E CONTROLE DOS ENABLES
         // =========================================================
-        if (finalPWM > 5) {
+        if (finalPWM > 0) {
             if (!bridgeActive) {
-                if (millis() - lastBridgeOffTime >= DEAD_TIME_MS) {
-                    // Ativa os pinos de Enable PRIMEIRO
-                    digitalWrite(REN_PIN, HIGH); 
-                    digitalWrite(LEN_PIN, HIGH);
-                    bridgeActive = true;
-                } else {
-                    // Segura o PWM em 0 enquanto o tempo de carência (Dead-Time) não passa
-                    finalPWM = 0;
-                    currentPWM = 0.0f; 
-                }
+                digitalWrite(REN_PIN, HIGH); 
+                digitalWrite(LEN_PIN, HIGH);
+                bridgeActive = true;
+            }
+            
+            if (currentDir > 0) {
+                ledcWrite(1, 0);         
+                ledcWrite(0, finalPWM);  
+            } else {
+                ledcWrite(0, 0);         
+                ledcWrite(1, finalPWM);  
             }
         } else {
+            // Se o motor parar, desativa a ponte e inicia o cronômetro do Dead-Time
             if (bridgeActive) {
                 bridgeActive = false;
                 lastBridgeOffTime = millis();
             }
-        }
-
-        // =========================================================
-        // 6. ESCRITA FINAL NOS PINOS (Direcionamento correto)
-        // =========================================================
-        if (bridgeActive) {
-            if (currentDir > 0) {
-                ledcWrite(1, 0);         // Garante canal oposto zerado
-                ledcWrite(0, finalPWM);  // Aplica PWM no lado ativo (R_PWM)
-            } else {
-                ledcWrite(0, 0);         // Garante canal oposto zerado
-                ledcWrite(1, finalPWM);  // Aplica PWM no lado ativo (L_PWM)
-            }
-        } else {
-            // Estado de repouso absoluto ou Dead-Time ativo
             ledcWrite(0, 0); 
             ledcWrite(1, 0);
             digitalWrite(REN_PIN, LOW); 
