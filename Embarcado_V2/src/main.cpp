@@ -451,6 +451,7 @@ public:
 class PropulsionSystem {
 private:
     float currentPWM = 0.0f; 
+    const float MIN_PWM = 45.0f;
     float maxCurrent = 28.0f; 
     bool enabled = false;
 
@@ -495,12 +496,15 @@ public:
     void update(float inputThrottle, float measuredCurrent) {
         if (!enabled) { disable(); return; }
 
-        float targetPWM = abs(inputThrottle) * 255.0f;
-        
+        float targetPWM = 0.0f;
+
+        if (abs(inputThrottle) > 0.02f) { // Zona morta do manche (2%)
+            targetPWM = MIN_PWM + abs(inputThrottle) * (255.0f - MIN_PWM);
+        }
         // 1. DETERMINAÇÃO DA DIREÇÃO ALVO (Evita o bug do zero do joystick)
         int requestedDir = currentDir;
-        if (targetPWM >= 5.0f) {
-            requestedDir = (inputThrottle > 0.0f) ? 1 : -1;
+        if (abs(inputThrottle) > 0.02f) {
+        requestedDir = (inputThrottle > 0.0f) ? 1 : -1;
         } else if (isReversing) {
             // Se já está no meio do processo de reversão, mantém o alvo da reversão
             // (direção oposta) mesmo se o piloto soltar o joystick no zero.
@@ -528,7 +532,6 @@ public:
 
                 // FORÇA O MOTOR A MORRER IMEDIATAMENTE (Corta PWM e zera rampa)
                 targetPWM = 0.0f; 
-                currentPWM = 0.0f; 
 
                 // Só libera a nova direção após decorridos os 2 segundos de silêncio absoluto
                 if (millis() - reverseStartTime >= REVERSE_DELAY_MS) {
