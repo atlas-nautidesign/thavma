@@ -542,7 +542,7 @@ public:
         // 4. RAMPA DE ACELERAÇÃO E FRENAGEM
         // =========================================================
         float stepUp = 5.0f;   
-        float stepDown = 8.0f;  
+        float stepDown = 2.5f;  
 
         if (targetPWM > currentPWM) {
             // Pula direto para a tensão útil, evitando o ruído de mosfet armando
