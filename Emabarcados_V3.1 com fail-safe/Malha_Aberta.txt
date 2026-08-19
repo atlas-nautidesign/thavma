@@ -1,0 +1,58 @@
+// ======================================================================
+// MODO DE IDENTIFICAÇÃO DE SISTEMA (MALHA ABERTA)
+// Aplica degrau de PWM fixo e loga t, PWM, RPM, Corrente via Serial
+// Ativar manualmente substituindo controlTask por identTask no setup()
+// ======================================================================
+
+void identTask(void *pvParameters) {
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = pdMS_TO_TICKS(10); // 100 Hz de log
+    const float dt = 0.01f;
+
+    const int PWM_STEP = 150;           // <-- degrau de PWM (0-255), ajuste aqui
+    const uint32_t PRE_STEP_MS = 500;   // tempo em repouso antes do degrau
+    const uint32_t TEST_DURATION_MS = 3000; // duração total do teste
+
+    // Habilita ponte H diretamente (sem passar pelo PI)
+    pinMode(REN_PIN, OUTPUT);
+    pinMode(LEN_PIN, OUTPUT);
+    ledcSetup(0, 16000, 8);
+    ledcSetup(1, 16000, 8);
+    ledcAttachPin(RPWM_PIN, 0);
+    ledcAttachPin(LPWM_PIN, 1);
+
+    digitalWrite(REN_PIN, HIGH);
+    digitalWrite(LEN_PIN, HIGH);
+    ledcWrite(0, 0);
+    ledcWrite(1, 0);
+
+    uint32_t testStart = millis();
+    bool stepApplied = false;
+
+    Serial.println("t_ms,pwm,rpm,current"); // cabeçalho CSV
+
+    while (1) {
+        sensors.update();
+        uint32_t elapsed = millis() - testStart;
+
+        int appliedPWM = 0;
+        if (elapsed >= PRE_STEP_MS) {
+            appliedPWM = PWM_STEP;   // degrau aplicado aqui
+        }
+        ledcWrite(0, appliedPWM);   // direção fixa (canal 0 = sentido positivo)
+        ledcWrite(1, 0);
+
+        // Log em CSV direto no Serial (capture com PuTTY/CoolTerm/screen -> arquivo .log -> renomeia .csv)
+        Serial.printf("%lu,%d,%.2f,%.3f\n",
+            elapsed, appliedPWM, sensors.getRPM(), sensors.getCurrent());
+
+        if (elapsed >= TEST_DURATION_MS) {
+            ledcWrite(0, 0); ledcWrite(1, 0);
+            digitalWrite(REN_PIN, LOW); digitalWrite(LEN_PIN, LOW);
+            Serial.println("FIM_TESTE");
+            vTaskDelete(NULL); // encerra a task, motor desligado
+        }
+
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
+    }
+}
