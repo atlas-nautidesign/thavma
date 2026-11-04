@@ -1,3 +1,5 @@
+//v3
+
 #include <Arduino.h>
 #include <Wire.h>
 #include <AS5600.h>                  
@@ -582,8 +584,8 @@ private:
     float ki_rpm = 0.05f;
     float integral_rpm = 0.0f;
 
-    float kp_cur = 0.15f; 
-    float ki_cur = 0.30f;
+    float kp_cur = 2.0f; 
+    float ki_cur = 5.0f;
     float integral_cur = 0.0f;
 
     float calculateEffectiveMaxCurrent(float targetRPM, float currentRPM) const {
